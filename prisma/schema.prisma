@@ -701,3 +701,16 @@ model PointOrder {
   @@index([mpOrderId])
   @@index([createdAt])
 }
+
+// Respostas de gravações já executadas, para reenvios do app (fila offline) não duplicarem dados.
+model IdempotencyKey {
+  id        Int      @id @default(autoincrement())
+  chave     String   @unique
+  metodo    String
+  rota      String
+  status    Int
+  resposta  Json     @default("{}")
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}

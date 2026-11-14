@@ -9,6 +9,7 @@ const { PrismaClient } = require("@prisma/client");
 const { format, parse, parseISO } = require("date-fns");
 const nodemailer = require("nodemailer");
 const { normalizarEntrada, maiusculo } = require("./normalizarEntrada");
+const { idempotencia } = require("./idempotencia");
 const prisma = new PrismaClient();
 const app = express();
 const port = 3000;
@@ -177,6 +178,9 @@ const auditoriaMiddleware = async (req, res, next) => {
   };
   next();
 };
+
+// Reenvios do app com a mesma chave não executam a gravação de novo (antes da auditoria, para não duplicá-la).
+app.use(idempotencia(prisma));
 
 // Aplica middleware de auditoria globalmente
 app.use(auditoriaMiddleware);
