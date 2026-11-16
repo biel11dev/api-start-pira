@@ -3794,9 +3794,36 @@ const gerarLinkPedidoCliente = (sale, status) => {
   return { link: `https://wa.me/${telefone}?text=${encodeURIComponent(mensagem)}`, mensagem, hasPhone: true };
 };
 
+// Pedido online sem mudança de status por mais de 4h é finalizado (a continuidade passa a ser manual, pelo WhatsApp).
+const PEDIDO_HORAS_SEM_ATUALIZACAO = 4;
+const PEDIDO_INTERVALO_VERIFICACAO_MS = 10 * 60 * 1000;
+let ultimaVerificacaoPedidosOnline = 0;
+
+const finalizarPedidosOnlineAntigos = async () => {
+  const limite = new Date(Date.now() - PEDIDO_HORAS_SEM_ATUALIZACAO * 60 * 60 * 1000);
+  const resultado = await prisma.sale.updateMany({
+    where: { origem: 'ONLINE', statusPedido: { in: ['pending', 'preparing', 'ready'] }, updatedAt: { lt: limite } },
+    data: { statusPedido: 'delivered' },
+  });
+  return resultado.count;
+};
+
+// Executado sob demanda nas consultas de pedidos (com intervalo mínimo), pois não há processo fixo em ambiente serverless.
+const verificarPedidosOnlineAntigos = async () => {
+  if (Date.now() - ultimaVerificacaoPedidosOnline < PEDIDO_INTERVALO_VERIFICACAO_MS) return;
+  ultimaVerificacaoPedidosOnline = Date.now();
+  try {
+    const total = await finalizarPedidosOnlineAntigos();
+    if (total > 0) console.log(`[Pedidos online] ${total} pedido(s) finalizado(s) por ${PEDIDO_HORAS_SEM_ATUALIZACAO}h sem atualização.`);
+  } catch (erro) {
+    console.error('[Pedidos online] Erro ao finalizar pedidos antigos:', erro.message);
+  }
+};
+
 // GET - Listar pedidos online (com filtro opcional por status)
 app.get('/api/sales/online', async (req, res) => {
   try {
+    await verificarPedidosOnlineAntigos();
     const { status } = req.query;
     const where = { origem: 'ONLINE' };
     if (status && PEDIDO_STATUS_LABELS[status]) where.statusPedido = status;
@@ -3817,6 +3844,7 @@ app.get('/api/sales/online', async (req, res) => {
 // Usado pela API pública (net) para sincronizar o andamento no histórico do cliente.
 app.get('/api/sales/status', async (req, res) => {
   try {
+    await verificarPedidosOnlineAntigos();
     const idsParam = String(req.query.ids || '').trim();
     if (!idsParam) return res.json([]);
 
@@ -7010,6 +7038,59 @@ app.put("/api/point/config", async (req, res) => {
   }
 });
 
+// GET diagnóstico da integração Mercado Pago (só nomes e estados; nunca devolve valores de variáveis).
+app.get("/api/point/diagnostico", authenticate, async (req, res) => {
+  try {
+    const esperadas = ["MP_ACCESS_TOKEN", "MP_WEBHOOK_SECRET", "MP_WEBHOOK_URL", "MP_TERMINAL_ID"];
+    const variaveis = {};
+    esperadas.forEach((n) => { variaveis[n] = !!process.env[n]; });
+    const nomesParecidos = Object.keys(process.env)
+      .filter((n) => /mp_|mercado|access|token|webhook|point/i.test(n) && !esperadas.includes(n) && !/^(npm_|VERCEL|NODE|PATH|SECRET_KEY|DATABASE|EMAIL_)/i.test(n))
+      .sort();
+    const problemas = [];
+    const diag = { ambiente: process.env.VERCEL_ENV || null, variaveis, nomesParecidos, problemas };
+
+    const token = process.env.MP_ACCESS_TOKEN;
+    if (!token) {
+      problemas.push("MP_ACCESS_TOKEN não encontrado neste servidor. Confira o nome exato da variável, se ela vale para o ambiente Production e faça um novo deploy (a Vercel só aplica variáveis novas em deploys novos).");
+    } else {
+      diag.tipoCredencial = token.startsWith("TEST-") ? "teste (sandbox)" : "produção";
+      try {
+        const { data } = await mpClient().get("/users/me");
+        diag.conta = { id: data.id, apelido: data.nickname || null, pais: data.site_id || null };
+      } catch (e) {
+        const { status, message } = mpErrorPayload(e);
+        problemas.push(`Token recusado pelo Mercado Pago (HTTP ${status}): ${message}`);
+      }
+      try {
+        const { data } = await mpClient().get("/terminals/v1/list", { params: { limit: 50 } });
+        const terminais = data?.data?.terminals || [];
+        diag.terminais = terminais.map((t) => ({ id: t.id, modo: t.operating_mode || null }));
+        if (!terminais.length) problemas.push("Nenhuma maquininha Point vinculada à conta deste token no Mercado Pago.");
+      } catch (e) {
+        const { status, message } = mpErrorPayload(e);
+        problemas.push(`Não foi possível listar as maquininhas (HTTP ${status}): ${message}`);
+      }
+    }
+
+    const config = await getPointConfig();
+    diag.terminalConfigurado = config.terminalId || null;
+    if (!config.terminalId) problemas.push("Nenhuma maquininha selecionada (PDV > Configurações > Maquininha Mercado Pago Point).");
+
+    if (!process.env.MP_WEBHOOK_SECRET) problemas.push("MP_WEBHOOK_SECRET ausente: as notificações do Mercado Pago não são validadas.");
+    const protocolo = req.headers["x-forwarded-proto"] || req.protocol;
+    diag.webhookUrlEsperada = `${protocolo}://${req.get("host")}/api/point/webhook`;
+
+    const formas = await prisma.pdvFormaPagamento.findMany({ orderBy: { id: "asc" } });
+    diag.formasPagamento = formas.map((f) => ({ nome: f.nome, ativo: f.ativo, maquininha: f.pointEnabled, tipo: f.pointType }));
+    if (!formas.some((f) => f.pointEnabled)) problemas.push("Nenhuma forma de pagamento está ligada à maquininha (PDV > Configurações > Formas de pagamento > Maquininha (Point)).");
+
+    res.json(diag);
+  } catch (error) {
+    res.status(500).json({ error: "Erro ao gerar diagnóstico", details: error.message });
+  }
+});
+
 // GET lista de terminals Point vinculados à conta.
 app.get("/api/point/terminals", async (req, res) => {
   try {
@@ -7432,7 +7513,7 @@ function validatePointWebhookSignature(req) {
   const receivedHash = parts.v1;
   if (!ts || !receivedHash) return false;
 
-  const dataId = (req.query["data.id"] || req.query.id || req.body?.data?.id || "").toString();
+  const dataId = (req.query["data.id"] || req.query.id || req.body?.data?.id || "").toString().toLowerCase();
   let manifest = "";
   if (dataId) manifest += `id:${dataId};`;
   if (xRequestId) manifest += `request-id:${xRequestId};`;
