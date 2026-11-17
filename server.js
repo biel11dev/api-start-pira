@@ -703,7 +703,7 @@ app.delete("/api/daily-readings/:id", async (req, res) => {
 // Opções marcadas como `base` entram em TODO combo, então cada uma limita o disponível
 // individualmente (menor estoque manda). As demais são alternativas entre si e somam a
 // quota que conseguem suprir para preencher o que sobra de `maxOpcoes`.
-const calcularDisponibilidadeCombo = (item) => {
+const calcularDisponibilidadeCombo = (item, limiteBase = Infinity) => {
   const grupos = (item.composicoes || []).filter((c) => c.obrigatorio);
   if (grupos.length === 0) return 0;
   let disponivel = Infinity;
@@ -731,14 +731,46 @@ const calcularDisponibilidadeCombo = (item) => {
 
     disponivel = Math.min(disponivel, limiteGrupo === Infinity ? 0 : limiteGrupo);
   }
+  // Sem a unidade base (ex.: garrafa) não existe combo: ela é o teto, os componentes nunca somam acima dela.
+  disponivel = Math.min(disponivel, limiteBase);
   return disponivel === Infinity ? 0 : Math.max(0, disponivel);
+};
+
+// Teto do combo = estoque da unidade base do mesmo produto (Product.baseUnit ou a menor unidade
+// não fracionada em estoque). Infinity quando o produto não tem unidade base cadastrada.
+const limiteDaUnidadeBase = (combo, linhas, eqMap) => {
+  if (!combo?.productId) return Infinity;
+  const irmaos = linhas.filter((e) => e.productId === combo.productId && e.id !== combo.id && !e.isCombo);
+  if (irmaos.length === 0) return Infinity;
+  const explicita = combo.product?.baseUnit;
+  let base = explicita ? irmaos.find((e) => e.unit === explicita) : null;
+  if (!base) {
+    let melhorValor = Infinity;
+    for (const e of irmaos) {
+      const eq = eqMap[e.unit];
+      if (eq?.isFractional) continue;
+      const valor = eq?.value ?? 1;
+      if (valor < melhorValor) { melhorValor = valor; base = e; }
+    }
+  }
+  return base ? Math.max(0, Math.floor(base.quantity || 0)) : Infinity;
+};
+
+const limiteBaseDoCombo = async (combo) => {
+  if (!combo?.isCombo || !combo.productId) return Infinity;
+  const [linhas, eqMap] = await Promise.all([
+    prisma.estoque.findMany({ where: { productId: combo.productId }, select: { id: true, productId: true, unit: true, quantity: true, isCombo: true } }),
+    buildEqMap(prisma),
+  ]);
+  const produto = combo.product || (await prisma.product.findUnique({ where: { id: combo.productId }, select: { baseUnit: true } }));
+  return limiteDaUnidadeBase({ ...combo, product: produto }, linhas, eqMap);
 };
 
 // Combos expõem o disponível calculado em `quantity` para que todas as telas
 // (PDV, estoque, carrinho) enxerguem o mesmo número sem tratamento especial.
-const comEstoqueDeCombo = (item) => {
+const comEstoqueDeCombo = (item, limiteBase = Infinity) => {
   if (!item?.isCombo) return item;
-  const disponivel = calcularDisponibilidadeCombo(item);
+  const disponivel = calcularDisponibilidadeCombo(item, limiteBase);
   return { ...item, quantity: disponivel, comboDisponivel: disponivel, quantidadePropria: item.quantity };
 };
 
@@ -753,7 +785,8 @@ app.get("/api/estoque_prod", async (req, res) => {
         _count: { select: { composicaoOpcoes: true } }
       }
     });
-    res.json(produtos.map(comEstoqueDeCombo));
+    const eqMap = produtos.some((p) => p.isCombo) ? await buildEqMap(prisma) : {};
+    res.json(produtos.map((p) => (p.isCombo ? comEstoqueDeCombo(p, limiteDaUnidadeBase(p, produtos, eqMap)) : p)));
   } catch (error) {
     res.status(500).json({ error: "Erro ao buscar estoque", details: error.message });
   }
@@ -769,7 +802,7 @@ app.get("/api/estoque_prod/:id", async (req, res) => {
         composicoes: { include: { opcoes: { include: { estoque: { select: { id: true, name: true, quantity: true, productId: true, unit: true, controlaMontante: true } } }, orderBy: { id: 'asc' } } }, orderBy: { ordem: 'asc' } }
       }
     });
-    res.json(product ? comEstoqueDeCombo(product) : { error: "Produto não encontrado" });
+    res.json(product ? comEstoqueDeCombo(product, await limiteBaseDoCombo(product)) : { error: "Produto não encontrado" });
   } catch (error) {
     res.status(500).json({ error: "Erro ao buscar produto", details: error.message });
   }
@@ -4325,7 +4358,7 @@ app.patch('/api/estoque_prod/:id/combo', async (req, res) => {
         composicoes: { include: { opcoes: { include: { estoque: { select: { id: true, name: true, quantity: true, productId: true, unit: true, controlaMontante: true } } }, orderBy: { id: 'asc' } } }, orderBy: { ordem: 'asc' } }
       }
     });
-    res.json(comEstoqueDeCombo(item));
+    res.json(comEstoqueDeCombo(item, await limiteBaseDoCombo(item)));
   } catch (error) {
     res.status(500).json({ error: 'Erro ao configurar combo', details: error.message });
   }
