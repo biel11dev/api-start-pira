@@ -703,16 +703,34 @@ app.delete("/api/daily-readings/:id", async (req, res) => {
 // Opções marcadas como `base` entram em TODO combo, então cada uma limita o disponível
 // individualmente (menor estoque manda). As demais são alternativas entre si e somam a
 // quota que conseguem suprir para preencher o que sobra de `maxOpcoes`.
+// Opções do mesmo produto controlado por montante saem do mesmo saldo em ML: contam uma vez só (a de maior quantidade).
+const quotaDasAlternativas = (alternativas) => {
+  let soma = 0;
+  const pools = new Map();
+  for (const o of alternativas) {
+    const cap = (o.estoque.quantity || 0) * Math.max(1, o.consomeQtd || 1);
+    if (o.estoque.controlaMontante && o.estoque.productId != null) {
+      pools.set(o.estoque.productId, Math.max(pools.get(o.estoque.productId) || 0, cap));
+    } else {
+      soma += cap;
+    }
+  }
+  for (const cap of pools.values()) soma += cap;
+  return soma;
+};
+
 const calcularDisponibilidadeCombo = (item, limiteBase = Infinity) => {
-  const grupos = (item.composicoes || []).filter((c) => c.obrigatorio);
-  if (grupos.length === 0) return 0;
+  const todos = item.composicoes || [];
+  if (todos.length === 0) return 0;
   let disponivel = Infinity;
-  for (const grupo of grupos) {
+  const capacidadesOpcionais = [];
+  for (const grupo of todos) {
     const quotaPorCombo = Math.max(1, grupo.maxOpcoes || 1);
     const opcoes = (grupo.opcoes || []).filter((o) => o.disponivel && o.estoque);
     const bases = opcoes.filter((o) => o.base);
     const alternativas = opcoes.filter((o) => !o.base);
 
+    // Item base entra em todo combo (já vem marcado no PDV), mesmo em grupo não obrigatório.
     let limiteGrupo = Infinity;
     for (const o of bases) {
       const consumo = Math.max(1, o.consomeQtd || 1);
@@ -721,15 +739,22 @@ const calcularDisponibilidadeCombo = (item, limiteBase = Infinity) => {
 
     const quotaBase = bases.reduce((s, o) => s + Math.max(1, o.consomeQtd || 1), 0);
     const quotaRestante = Math.max(0, quotaPorCombo - quotaBase);
+    let limiteAlternativas = Infinity;
     if (quotaRestante > 0) {
-      const quotaAlternativas = alternativas.reduce(
-        (soma, o) => soma + (o.estoque.quantity || 0) * Math.max(1, o.consomeQtd || 1),
-        0
-      );
-      limiteGrupo = Math.min(limiteGrupo, Math.floor(quotaAlternativas / quotaRestante));
+      limiteAlternativas = Math.floor(quotaDasAlternativas(alternativas) / quotaRestante);
     }
 
-    disponivel = Math.min(disponivel, limiteGrupo === Infinity ? 0 : limiteGrupo);
+    if (grupo.obrigatorio) {
+      limiteGrupo = Math.min(limiteGrupo, limiteAlternativas);
+      disponivel = Math.min(disponivel, limiteGrupo === Infinity ? 0 : limiteGrupo);
+    } else {
+      if (limiteGrupo !== Infinity) disponivel = Math.min(disponivel, limiteGrupo);
+      if (limiteAlternativas !== Infinity) capacidadesOpcionais.push(limiteAlternativas);
+    }
+  }
+  // Sem grupo obrigatório nem item base, o combo sai do grupo opcional mais abastecido.
+  if (disponivel === Infinity && capacidadesOpcionais.length > 0) {
+    disponivel = Math.max(...capacidadesOpcionais);
   }
   // Sem a unidade base (ex.: garrafa) não existe combo: ela é o teto, os componentes nunca somam acima dela.
   disponivel = Math.min(disponivel, limiteBase);
@@ -742,6 +767,10 @@ const limiteDaUnidadeBase = (combo, linhas, eqMap) => {
   if (!combo?.productId) return Infinity;
   const irmaos = linhas.filter((e) => e.productId === combo.productId && e.id !== combo.id && !e.isCombo);
   if (irmaos.length === 0) return Infinity;
+  // Produto por montante: os componentes já saem do mesmo saldo em ML, sem teto por garrafa.
+  if (irmaos.some((e) => e.controlaMontante)) return Infinity;
+  const garrafa = irmaos.find((e) => String(e.unit || '').trim().toUpperCase() === 'GARRAFA');
+  if (garrafa) return Math.max(0, Math.floor(garrafa.quantity || 0));
   const explicita = combo.product?.baseUnit;
   let base = explicita ? irmaos.find((e) => e.unit === explicita) : null;
   if (!base) {
@@ -759,7 +788,7 @@ const limiteDaUnidadeBase = (combo, linhas, eqMap) => {
 const limiteBaseDoCombo = async (combo) => {
   if (!combo?.isCombo || !combo.productId) return Infinity;
   const [linhas, eqMap] = await Promise.all([
-    prisma.estoque.findMany({ where: { productId: combo.productId }, select: { id: true, productId: true, unit: true, quantity: true, isCombo: true } }),
+    prisma.estoque.findMany({ where: { productId: combo.productId }, select: { id: true, productId: true, unit: true, quantity: true, isCombo: true, controlaMontante: true } }),
     buildEqMap(prisma),
   ]);
   const produto = combo.product || (await prisma.product.findUnique({ where: { id: combo.productId }, select: { baseUnit: true } }));
