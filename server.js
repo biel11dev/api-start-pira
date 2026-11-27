@@ -464,10 +464,23 @@ app.get("/api/clients/:id", async (req, res) => {
   }
 });
 
-app.post("/api/clients", async (req, res) => res.json(await prisma.client.create({ data: req.body })));
+app.post("/api/clients", async (req, res) => {
+  try {
+    const { name, totalDebt } = req.body;
+    if (!name || !String(name).trim()) return res.status(400).json({ error: "Nome do cliente é obrigatório" });
+    const client = await prisma.client.create({ data: { name, totalDebt: parseFloat(totalDebt) || 0 } });
+    res.json(client);
+  } catch (error) {
+    res.status(500).json({ error: "Erro ao criar cliente", details: error.message });
+  }
+});
 
 app.put("/api/clients/:id", async (req, res) => {
-  res.json(await prisma.client.update({ where: { id: parseInt(req.params.id) }, data: req.body }));
+  try {
+    res.json(await prisma.client.update({ where: { id: parseInt(req.params.id) }, data: req.body }));
+  } catch (error) {
+    res.status(500).json({ error: "Erro ao atualizar cliente", details: error.message });
+  }
 });
 
 app.delete("/api/clients/:id", async (req, res) => {
