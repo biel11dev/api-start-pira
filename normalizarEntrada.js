@@ -48,6 +48,7 @@ const REGRAS = [
   { rota: /^\/api\/composicoes(\/\d+)?$/, campos: ["nome"] },
   { rota: /^\/api\/composicoes\/(\d+\/opcoes|opcoes\/\d+)$/, campos: ["nome"] },
   { rota: /^\/api\/composicoes\/\d+\/opcao-estoque$/, campos: ["nome", "unit"] },
+  { rota: /^\/api\/lista-componentes(\/\d+)?$/, campos: ["nome", "itens[].nome"] },
   { rota: /^\/api\/employees(\/\d+)?$/, campos: ["name"] },
   { rota: /^\/api\/(despesas|cadastrodesp|desp-pessoal)(\/\d+)?$/, campos: ["nomeDespesa"] },
   { rota: /^\/api\/cat-desp-pessoal(\/\d+)?$/, campos: ["nomeCategoria"] },

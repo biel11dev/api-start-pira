@@ -123,6 +123,7 @@ model Estoque {
   saleItems        SaleItem[]
   composicoes      ComposicaoProduto[]
   composicaoOpcoes ComposicaoOpcao[]
+  listaComponentesItens ListaComponentesItem[]
   estoqueMinimo    EstoqueMinimo?
   listaCompras     ListaCompras[]
   followUps        FollowUp[]
@@ -598,6 +599,31 @@ model ComposicaoOpcao {
   createdAt    DateTime          @default(now())
 
   @@index([composicaoId])
+  @@index([estoqueId])
+}
+
+// Listas salvas de componentes: modelos reutilizáveis para preencher as opções de um grupo de composição
+model ListaComponentes {
+  id        Int                    @id @default(autoincrement())
+  nome      String
+  itens     ListaComponentesItem[]
+  createdAt DateTime               @default(now())
+  updatedAt DateTime               @updatedAt
+}
+
+model ListaComponentesItem {
+  id         Int              @id @default(autoincrement())
+  listaId    Int
+  lista      ListaComponentes @relation(fields: [listaId], references: [id], onDelete: Cascade)
+  estoqueId  Int?
+  estoque    Estoque?         @relation(fields: [estoqueId], references: [id], onDelete: SetNull)
+  nome       String
+  valorExtra Float            @default(0)
+  exclusivo  Boolean          @default(false)
+  base       Boolean          @default(false)
+  consomeQtd Int              @default(1)
+
+  @@index([listaId])
   @@index([estoqueId])
 }
 

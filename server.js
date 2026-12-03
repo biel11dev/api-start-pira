@@ -60,6 +60,7 @@ const rotaParaModulo = (rota) => {
   if (rota.includes("/api/products")) return "produtos";
   if (rota.includes("/api/categories")) return "estoque";
   if (rota.includes("/api/unit-equivalences")) return "estoque";
+  if (rota.includes("/api/lista-componentes") || rota.includes("/importar-lista")) return "estoque";
   if (rota.includes("/api/stock-movements")) return "estoque";
   if (rota.includes("/api/machines")) return "maquinas";
   if (rota.includes("/api/machine-week")) return "maquinas";
@@ -4291,6 +4292,137 @@ app.put('/api/composicoes/:id', async (req, res) => {
   }
 });
 
+// ===================== LISTAS DE COMPONENTES (modelos reutilizáveis) =====================
+
+const includeListaComponentes = {
+  itens: {
+    include: { estoque: { select: { id: true, name: true, quantity: true, unit: true } } },
+    orderBy: { id: 'asc' }
+  }
+};
+
+// Valida os itens recebidos e resolve o nome a partir do estoque (sem duplicar o mesmo item).
+async function prepararItensLista(itens) {
+  if (!Array.isArray(itens) || itens.length === 0) return { error: 'Adicione ao menos um item à lista' };
+  const ids = [...new Set(itens.map((i) => parseInt(i.estoqueId)).filter(Number.isInteger))];
+  const estoques = await prisma.estoque.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } });
+  const nomes = new Map(estoques.map((e) => [e.id, e.name]));
+  const vistos = new Set();
+  const dados = [];
+  for (const i of itens) {
+    const estoqueId = parseInt(i.estoqueId);
+    if (!nomes.has(estoqueId)) return { error: 'Item de estoque inválido na lista' };
+    if (vistos.has(estoqueId)) continue;
+    vistos.add(estoqueId);
+    dados.push({
+      estoqueId,
+      nome: nomes.get(estoqueId),
+      valorExtra: parseFloat(i.valorExtra) || 0,
+      exclusivo: !!i.exclusivo,
+      base: !!i.base,
+      consomeQtd: Math.max(1, parseInt(i.consomeQtd) || 1)
+    });
+  }
+  return { dados };
+}
+
+app.get('/api/lista-componentes', async (req, res) => {
+  try {
+    const listas = await prisma.listaComponentes.findMany({
+      include: includeListaComponentes,
+      orderBy: { nome: 'asc' }
+    });
+    res.json(listas);
+  } catch (error) {
+    res.status(500).json({ error: 'Erro ao buscar listas de componentes', details: error.message });
+  }
+});
+
+app.post('/api/lista-componentes', async (req, res) => {
+  try {
+    const { nome, itens } = req.body;
+    if (!nome || !String(nome).trim()) return res.status(400).json({ error: 'Nome da lista é obrigatório' });
+    const { dados, error } = await prepararItensLista(itens);
+    if (error) return res.status(400).json({ error });
+    const lista = await prisma.listaComponentes.create({
+      data: { nome: String(nome).trim(), itens: { create: dados } },
+      include: includeListaComponentes
+    });
+    res.status(201).json(lista);
+  } catch (error) {
+    res.status(500).json({ error: 'Erro ao criar lista de componentes', details: error.message });
+  }
+});
+
+app.put('/api/lista-componentes/:id', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+    const { nome, itens } = req.body;
+    if (!nome || !String(nome).trim()) return res.status(400).json({ error: 'Nome da lista é obrigatório' });
+    const { dados, error } = await prepararItensLista(itens);
+    if (error) return res.status(400).json({ error });
+    const lista = await prisma.$transaction(async (tx) => {
+      await tx.listaComponentesItem.deleteMany({ where: { listaId: id } });
+      return tx.listaComponentes.update({
+        where: { id },
+        data: { nome: String(nome).trim(), itens: { create: dados } },
+        include: includeListaComponentes
+      });
+    });
+    res.json(lista);
+  } catch (error) {
+    if (error.code === 'P2025') return res.status(404).json({ error: 'Lista não encontrada' });
+    res.status(500).json({ error: 'Erro ao atualizar lista de componentes', details: error.message });
+  }
+});
+
+app.delete('/api/lista-componentes/:id', async (req, res) => {
+  try {
+    await prisma.listaComponentes.delete({ where: { id: parseInt(req.params.id) } });
+    res.json({ message: 'Lista excluída' });
+  } catch (error) {
+    if (error.code === 'P2025') return res.status(404).json({ error: 'Lista não encontrada' });
+    res.status(500).json({ error: 'Erro ao excluir lista de componentes', details: error.message });
+  }
+});
+
+// Copia os itens de uma lista salva como opções de um grupo de composição.
+// Ignora itens já presentes no grupo, o próprio item do grupo e itens cujo estoque foi removido.
+app.post('/api/composicoes/:id/importar-lista', async (req, res) => {
+  try {
+    const composicaoId = parseInt(req.params.id);
+    const listaId = parseInt(req.body.listaId);
+    if (!Number.isInteger(listaId)) return res.status(400).json({ error: 'listaId é obrigatório' });
+    const [comp, lista] = await Promise.all([
+      prisma.composicaoProduto.findUnique({ where: { id: composicaoId }, include: { opcoes: true } }),
+      prisma.listaComponentes.findUnique({ where: { id: listaId }, include: { itens: { orderBy: { id: 'asc' } } } })
+    ]);
+    if (!comp) return res.status(404).json({ error: 'Componente não encontrado' });
+    if (!lista) return res.status(404).json({ error: 'Lista não encontrada' });
+    const existentes = new Set(comp.opcoes.map((o) => o.estoqueId).filter(Boolean));
+    const novos = lista.itens.filter(
+      (i) => i.estoqueId && i.estoqueId !== comp.estoqueId && !existentes.has(i.estoqueId)
+    );
+    if (novos.length > 0) {
+      await prisma.composicaoOpcao.createMany({
+        data: novos.map((i) => ({
+          composicaoId,
+          nome: i.nome,
+          estoqueId: i.estoqueId,
+          valorExtra: i.valorExtra,
+          exclusivo: i.exclusivo,
+          base: i.base,
+          consomeQtd: i.consomeQtd,
+          disponivel: true
+        }))
+      });
+    }
+    res.status(201).json({ importados: novos.length, ignorados: lista.itens.length - novos.length });
+  } catch (error) {
+    res.status(500).json({ error: 'Erro ao importar lista de componentes', details: error.message });
+  }
+});
+
 app.delete('/api/composicoes/:id', async (req, res) => {
   try {
     await prisma.composicaoProduto.delete({ where: { id: parseInt(req.params.id) } });
@@ -5753,6 +5885,61 @@ app.get("/api/pdv-premio", async (req, res) => {
   }
 });
 
+// Prêmios agrupados por semana (segunda a domingo) para conferência no Gastos Bar.
+// Independentes de funcionários: não retorna userId/userName e não entra no desconto do Ponto.
+app.get("/api/pdv-premio/semanas", async (req, res) => {
+  try {
+    const limite = parseInt(req.query.semanas) || 26;
+    const premios = await prisma.pdvPremio.findMany({
+      select: {
+        id: true,
+        valor: true,
+        observacao: true,
+        createdAt: true,
+        origens: { select: { nome: true, valor: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+
+    const chaveSemana = (date) => {
+      const d = new Date(date);
+      const day = d.getDay();
+      const diff = d.getDate() - day + (day === 0 ? -6 : 1); // segunda
+      const monday = new Date(d.setDate(diff));
+      monday.setHours(0, 0, 0, 0);
+      return monday.toISOString().split("T")[0];
+    };
+
+    const semanasMap = {};
+    for (const p of premios) {
+      const chave = chaveSemana(p.createdAt);
+      if (!semanasMap[chave]) semanasMap[chave] = { semana: chave, premios: [], total: 0 };
+      semanasMap[chave].premios.push(p);
+      semanasMap[chave].total += p.valor;
+    }
+
+    res.json(Object.values(semanasMap).sort((a, b) => b.semana.localeCompare(a.semana)).slice(0, limite));
+  } catch (error) {
+    res.status(500).json({ error: "Erro ao buscar prêmios por semana", details: error.message });
+  }
+});
+
+// Comprovantes (imagens base64) de um prêmio; fora da listagem por serem pesados.
+app.get("/api/pdv-premio/:id/comprovantes", async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "Id inválido" });
+    const premio = await prisma.pdvPremio.findUnique({
+      where: { id },
+      select: { id: true, imagem1: true, imagem2: true },
+    });
+    if (!premio) return res.status(404).json({ error: "Prêmio não encontrado" });
+    res.json(premio);
+  } catch (error) {
+    res.status(500).json({ error: "Erro ao buscar comprovantes", details: error.message });
+  }
+});
+
 // ROTAS CONFIG VENDA — CUPONS
 app.get("/api/pdv-cupons", async (req, res) => {
   try {
@@ -6474,6 +6661,11 @@ app.put("/api/pdv-caixa-controle/fechar", async (req, res) => {
     const saldoFinal = entradas - saidas;
     const fechadoEm = new Date();
 
+    // Ao fechar o dia todas as origens (BAG, MÁQUINA, CAIXA) voltam a zero, na mesma transação do fechamento.
+    // O CAIXA é calculado pelas transações do caixa aberto, então aqui só se limpa o valor gravado.
+    const origensComSaldo = await prisma.pdvOrigemSaldo.findMany({ where: { saldo: { not: 0 } } });
+    const origensZeradas = origensComSaldo.map((o) => ({ nome: o.nome, saldo: o.saldo }));
+
     // Helpers de integração com Caixa Principal
     const parseValorBRL = (valorStr) => {
       if (!valorStr) return 0;
@@ -6517,20 +6709,41 @@ app.put("/api/pdv-caixa-controle/fechar", async (req, res) => {
       return `${y}-${m}-${d}`;
     };
 
-    const caixaFechado = await prisma.pdvCaixaControle.update({
-      where: { id: caixaAberto.id },
-      data: {
-        status: "FECHADO",
-        saldoFinal,
-        totalEntradas: entradas,
-        totalSaidas: saidas,
-        fechadoPorId: userId,
-        fechadoPorNome: userName,
-        fechadoEm,
-        observacao: observacao ? `${caixaAberto.observacao || ""} | Fechamento: ${observacao}`.trim() : caixaAberto.observacao,
-      },
-      include: { transacoes: true },
-    });
+    const [caixaFechado] = await prisma.$transaction([
+      prisma.pdvCaixaControle.update({
+        where: { id: caixaAberto.id },
+        data: {
+          status: "FECHADO",
+          saldoFinal,
+          totalEntradas: entradas,
+          totalSaidas: saidas,
+          fechadoPorId: userId,
+          fechadoPorNome: userName,
+          fechadoEm,
+          observacao: observacao ? `${caixaAberto.observacao || ""} | Fechamento: ${observacao}`.trim() : caixaAberto.observacao,
+        },
+        include: { transacoes: true },
+      }),
+      ...origensComSaldo.flatMap((o) => [
+        prisma.pdvOrigemSaldo.update({ where: { id: o.id }, data: { saldo: 0 } }),
+        ...(o.nome === "CAIXA"
+          ? []
+          : [
+              prisma.pdvOrigemSaldoMovimento.create({
+                data: {
+                  origemId: o.id,
+                  tipo: "AJUSTE",
+                  valor: Math.abs(o.saldo),
+                  saldoAntes: o.saldo,
+                  saldoDepois: 0,
+                  descricao: "Fechamento do caixa — saldo zerado",
+                  userId,
+                  userName,
+                },
+              }),
+            ]),
+      ]),
+    ]);
 
     // ================= INTEGRAÇÃO SUB-CAIXA (PDV) -> CAIXA PRINCIPAL =================
     // Período operacional do caixa: abertura (dia N) até fechamento (dia N+1)
@@ -6600,7 +6813,7 @@ app.put("/api/pdv-caixa-controle/fechar", async (req, res) => {
       });
     }
 
-    res.json(caixaFechado);
+    res.json({ ...caixaFechado, origensZeradas });
   } catch (error) {
     res.status(500).json({ error: "Erro ao fechar caixa", details: error.message });
   }
