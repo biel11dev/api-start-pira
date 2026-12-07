@@ -3324,6 +3324,21 @@ async function baixarEstoqueComConversao(tx, estoqueId, needed, eqMap, saleId, d
   });
 }
 
+// Limite por cliente: comandas ABERTAS + valor novo não podem ultrapassar "limite_comanda".
+const verificarLimiteComanda = async (clientId, valorNovo) => {
+  const limiteConfig = await prisma.pdvConfigVenda.findFirst({ where: { chave: "limite_comanda" } });
+  if (!limiteConfig) return null;
+  const limite = parseFloat(limiteConfig.valor);
+  if (Number.isNaN(limite)) return null;
+  const agg = await prisma.pdvComanda.aggregate({ where: { clientId, status: "ABERTA" }, _sum: { total: true } });
+  const emAberto = agg._sum.total || 0;
+  const totalAberto = emAberto + valorNovo;
+  if (totalAberto <= limite) return null;
+  return emAberto > 0
+    ? `Limite da comanda atingido! Em aberto: R$ ${emAberto.toFixed(2)} + R$ ${valorNovo.toFixed(2)} = R$ ${totalAberto.toFixed(2)}, Limite: R$ ${limite.toFixed(2)}. Acerte (feche) a comanda do cliente para abrir uma nova.`
+    : `Valor acima do limite de comanda (R$ ${limite.toFixed(2)}).`;
+};
+
 // Rota para criar uma nova venda (PDV) com baixa de estoque
 app.post('/api/sales', async (req, res) => {
   try {
@@ -3393,24 +3408,20 @@ app.post('/api/sales', async (req, res) => {
       }
     }
 
-    // Verificar limite de comanda se pendente (usa soma de comandas abertas, não totalDebt)
+    // Pendente: os itens entram na comanda ABERTA do cliente (se houver) e o limite vale para o conjunto.
+    let comandaAberta = null;
+    const valorComandaPendente = splitPay
+      ? parseFloat((splitPay.find(s => s.forma === "pendente") || {}).valor || 0)
+      : parseFloat(finalTotal || total) + saqueFee;
     if (pendente && pendente.clientId) {
       const client = await prisma.client.findUnique({ where: { id: pendente.clientId } });
       if (!client) return res.status(400).json({ error: "Cliente não encontrado." });
-      const limiteConfig = await prisma.pdvConfigVenda.findFirst({ where: { chave: "limite_comanda" } });
-      if (limiteConfig) {
-        const limite = parseFloat(limiteConfig.valor);
-        const valorPendente = parseFloat(finalTotal || total);
-        // Somar comandas abertas do cliente
-        const comandasAbertas = await prisma.pdvComanda.aggregate({
-          where: { clientId: pendente.clientId, status: "ABERTA" },
-          _sum: { total: true },
-        });
-        const totalAberto = (comandasAbertas._sum.total || 0) + valorPendente;
-        if (totalAberto > limite) {
-          return res.status(400).json({ error: `Limite de comanda excedido! Total em aberto: R$ ${(comandasAbertas._sum.total || 0).toFixed(2)} + R$ ${valorPendente.toFixed(2)} = R$ ${totalAberto.toFixed(2)}, Limite: R$ ${limite.toFixed(2)}` });
-        }
-      }
+      comandaAberta = await prisma.pdvComanda.findFirst({
+        where: { clientId: pendente.clientId, status: "ABERTA" },
+        orderBy: { createdAt: "asc" },
+      });
+      const erroLimite = await verificarLimiteComanda(pendente.clientId, valorComandaPendente);
+      if (erroLimite) return res.status(400).json({ error: erroLimite });
     }
 
     // Verificar senha do Vale se necessário
@@ -3623,27 +3634,31 @@ app.post('/api/sales', async (req, res) => {
         }
       }
 
-      // 3. Se pendente, criar COMANDA (NÃO fiado imediatamente) - fiado só após 24h sem pagamento
+      // 3. Se pendente, os itens vão para a COMANDA ABERTA do cliente (ou abre uma nova) - fiado só após 24h sem pagamento
       if (pendente && pendente.clientId) {
-        await tx.pdvComanda.create({
-          data: {
-            clientId: pendente.clientId,
-            saleId: sale.id,
-            total: splitPay
-              ? parseFloat((splitPay.find(s => s.forma === "pendente") || {}).valor || 0)
-              : saleTotal,
-            status: "ABERTA",
-            items: {
-              create: items.map(item => ({
-                productName: item.name,
-                quantity: item.quantity,
-                unitPrice: item.price,
-                total: item.price * item.quantity,
-                estoqueId: item.id,
-              }))
-            }
-          }
-        });
+        const itensComanda = items.map(item => ({
+          productName: item.name,
+          quantity: item.quantity,
+          unitPrice: item.price,
+          total: item.price * item.quantity,
+          estoqueId: item.id,
+        }));
+        if (comandaAberta) {
+          await tx.pdvComanda.update({
+            where: { id: comandaAberta.id },
+            data: { total: { increment: valorComandaPendente }, items: { create: itensComanda } },
+          });
+        } else {
+          await tx.pdvComanda.create({
+            data: {
+              clientId: pendente.clientId,
+              saleId: sale.id,
+              total: valorComandaPendente,
+              status: "ABERTA",
+              items: { create: itensComanda },
+            },
+          });
+        }
       }
 
       // 4. Se cupom foi usado, incrementar vezesUsado
@@ -6299,6 +6314,9 @@ app.post("/api/pdv-comandas/:id/items", async (req, res) => {
     if (comanda.status !== "ABERTA") return res.status(400).json({ error: "Comanda já foi fechada" });
 
     const totalAdicionado = items.reduce((s, i) => s + (i.price * i.quantity), 0);
+
+    const erroLimite = await verificarLimiteComanda(comanda.clientId, totalAdicionado);
+    if (erroLimite) return res.status(400).json({ error: erroLimite });
 
     const updated = await prisma.$transaction(async (tx) => {
       // Adicionar itens
