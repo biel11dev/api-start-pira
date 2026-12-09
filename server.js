@@ -3228,7 +3228,9 @@ function parseSelecoesComposicao(composicaoJSON) {
   return escolhas;
 }
 
-async function baixarEstoqueComConversao(tx, estoqueId, needed, eqMap, saleId, descricao, rotuloErro) {
+async function baixarEstoqueComConversao(tx, estoqueId, needed, eqMap, saleId, descricao, rotuloErro, ref) {
+  const refTipo = ref?.tipo || 'Sale';
+  const refTexto = ref?.texto || `Venda #${saleId}`;
   const estoqueItem = await tx.estoque.findUnique({ where: { id: estoqueId } });
   if (!estoqueItem) return;
   // Descartáveis (contabiliza=false) não baixam estoque
@@ -3246,7 +3248,7 @@ async function baixarEstoqueComConversao(tx, estoqueId, needed, eqMap, saleId, d
         newStock: mov.newStock,
         description: descricao,
         referenceId: saleId,
-        referenceType: 'Sale'
+        referenceType: refTipo
       }
     });
     return;
@@ -3277,9 +3279,9 @@ async function baixarEstoqueComConversao(tx, estoqueId, needed, eqMap, saleId, d
           quantity: -neededSiblings,
           previousStock: siblingPrevStock,
           newStock: siblingNewStock,
-          description: `Conversão automática p/ Venda #${saleId}: ${neededSiblings}x ${sibling.unit} → ${gainedCurrentUnits}x ${estoqueItem.unit} (${descricao})`,
+          description: `Conversão automática p/ ${refTexto}: ${neededSiblings}x ${sibling.unit} → ${gainedCurrentUnits}x ${estoqueItem.unit} (${descricao})`,
           referenceId: saleId,
-          referenceType: 'Sale'
+          referenceType: refTipo
         }
       });
 
@@ -3292,9 +3294,9 @@ async function baixarEstoqueComConversao(tx, estoqueId, needed, eqMap, saleId, d
           quantity: gainedCurrentUnits,
           previousStock: currentStock,
           newStock: stockAfterConversion,
-          description: `Conversão automática de ${neededSiblings}x ${sibling.unit} → ${gainedCurrentUnits}x ${estoqueItem.unit} p/ Venda #${saleId}`,
+          description: `Conversão automática de ${neededSiblings}x ${sibling.unit} → ${gainedCurrentUnits}x ${estoqueItem.unit} p/ ${refTexto}`,
           referenceId: saleId,
-          referenceType: 'Sale'
+          referenceType: refTipo
         }
       });
 
@@ -3319,7 +3321,7 @@ async function baixarEstoqueComConversao(tx, estoqueId, needed, eqMap, saleId, d
       newStock: newStock,
       description: descricao,
       referenceId: saleId,
-      referenceType: 'Sale'
+      referenceType: refTipo
     }
   });
 }
@@ -6309,6 +6311,9 @@ app.get("/api/pdv-comandas/:id", async (req, res) => {
 app.post("/api/pdv-comandas/:id/items", async (req, res) => {
   try {
     const { items } = req.body;
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: "Informe pelo menos um item" });
+    }
     const comanda = await prisma.pdvComanda.findUnique({ where: { id: parseInt(req.params.id) } });
     if (!comanda) return res.status(404).json({ error: "Comanda não encontrada" });
     if (comanda.status !== "ABERTA") return res.status(400).json({ error: "Comanda já foi fechada" });
@@ -6319,7 +6324,10 @@ app.post("/api/pdv-comandas/:id/items", async (req, res) => {
     if (erroLimite) return res.status(400).json({ error: erroLimite });
 
     const updated = await prisma.$transaction(async (tx) => {
-      // Adicionar itens
+      const eqMap = {};
+      (await tx.unitEquivalence.findMany()).forEach(e => { eqMap[e.unitName] = e; });
+      const ref = { tipo: 'Comanda', texto: `Comanda #${comanda.id}` };
+
       for (const item of items) {
         await tx.pdvComandaItem.create({
           data: {
@@ -6331,25 +6339,38 @@ app.post("/api/pdv-comandas/:id/items", async (req, res) => {
             estoqueId: item.id || null,
           }
         });
-        // Dar baixa no estoque
-        if (item.id) {
-          const estoqueItem = await tx.estoque.findUnique({ where: { id: item.id } });
-          if (estoqueItem && estoqueItem.quantity >= item.quantity) {
-            const prev = estoqueItem.quantity;
-            let novo = prev - item.quantity;
-            if (estoqueItem.controlaMontante) {
-              novo = (await movimentarMontante(tx, estoqueItem, -item.quantity)).newStock;
-            } else {
-              await tx.estoque.update({ where: { id: item.id }, data: { quantity: novo } });
-            }
-            await tx.stockMovement.create({
-              data: {
-                estoqueId: item.id, type: 'SALE', quantity: -item.quantity,
-                previousStock: prev, newStock: novo,
-                description: `Comanda #${comanda.id} - ${item.name} (${item.quantity}x)`,
-                referenceType: 'Comanda'
-              }
+        if (!item.id) continue;
+
+        const estoqueItem = await tx.estoque.findUnique({ where: { id: item.id } });
+        if (!estoqueItem) throw new Error(`Produto "${item.name}" não encontrado no estoque.`);
+
+        // Mesma regra da venda: descartável (contabiliza=false) não baixa, combo baixa só os componentes,
+        // montante e conversão de unidade irmã são tratados na própria baixa.
+        if (!estoqueItem.isCombo) {
+          await baixarEstoqueComConversao(
+            tx, item.id, item.quantity, eqMap, comanda.id,
+            `Comanda #${comanda.id} - ${item.name} (${item.quantity}x)`,
+            `"${item.name}"`,
+            ref
+          );
+        }
+
+        if (item.composicao) {
+          const escolhas = parseSelecoesComposicao(item.composicao);
+          if (escolhas.length > 0) {
+            const opcoes = await tx.composicaoOpcao.findMany({
+              where: { id: { in: escolhas.map((e) => e.opcaoId) }, estoqueId: { not: null } }
             });
+            for (const opcao of opcoes) {
+              const escolhida = escolhas.find((e) => e.opcaoId === opcao.id);
+              const needed = item.quantity * (escolhida?.qtd || 1);
+              await baixarEstoqueComConversao(
+                tx, opcao.estoqueId, needed, eqMap, comanda.id,
+                `Comanda #${comanda.id} - Componente "${opcao.nome}" p/ ${item.name} (${needed}x)`,
+                `o componente "${opcao.nome}"`,
+                ref
+              );
+            }
           }
         }
       }
@@ -6359,10 +6380,13 @@ app.post("/api/pdv-comandas/:id/items", async (req, res) => {
         data: { total: { increment: totalAdicionado } },
         include: { client: true, items: true },
       });
-    });
+    }, { timeout: 30000, maxWait: 30000 });
 
     res.json(updated);
   } catch (error) {
+    if (error.message && (error.message.includes('Estoque insuficiente') || error.message.includes('não encontrado'))) {
+      return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({ error: "Erro ao adicionar itens", details: error.message });
   }
 });
