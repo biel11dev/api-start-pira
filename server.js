@@ -1164,6 +1164,22 @@ function getISOWeekString(date = new Date()) {
   return `${d.getFullYear()}-W${String(weekNum).padStart(2, "0")}`;
 }
 
+const MS_DIA = 86400000;
+const diasEntre = (a, b) => Math.round((Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / MS_DIA);
+const somarDias = (data, dias) => new Date(Date.parse(`${data}T00:00:00Z`) + dias * MS_DIA).toISOString().slice(0, 10);
+
+// Chave (AAAA-MM-DD do início) do ciclo de follow-up vigente do item; null = ainda não começou.
+// Itens sem agendamento seguem a semana ISO.
+function cicloFollowUp(item, hoje = dataHoraLocal(new Date()).date) {
+  if (item.followUpInicio && item.followUpIntervaloDias > 0) {
+    const inicio = item.followUpInicio.toISOString().slice(0, 10);
+    const dias = diasEntre(hoje, inicio);
+    if (dias < 0) return null;
+    return somarDias(inicio, Math.floor(dias / item.followUpIntervaloDias) * item.followUpIntervaloDias);
+  }
+  return getISOWeekString();
+}
+
 // Verifica se existe uma unidade de medida MAIOR (irmã) do mesmo produto com estoque
 // disponível para conversão automática. Nesse caso o item NÃO está realmente em falta,
 // pois a próxima venda converte a unidade maior sob demanda.
@@ -1226,13 +1242,14 @@ async function criarListaComprasSeNecessario(estoqueId, novaQuantidade) {
 // FOLLOW-UP
 // ============================================================
 
-// Gerar follow-ups da semana atual para todos os itens com contabiliza=false
+// Gerar follow-ups do ciclo vigente para todos os itens com contabiliza=false
 app.post("/api/followup/gerar-semana", async (req, res) => {
   try {
-    const semana = getISOWeekString();
-    const itens = await prisma.estoque.findMany({ where: { contabiliza: false }, select: { id: true } });
+    const itens = await prisma.estoque.findMany({ where: { contabiliza: false }, select: { id: true, followUpInicio: true, followUpIntervaloDias: true } });
     const criados = [];
     for (const item of itens) {
+      const semana = cicloFollowUp(item);
+      if (!semana) continue;
       try {
         const fu = await prisma.followUp.upsert({
           where: { estoqueId_semana: { estoqueId: item.id, semana } },
@@ -1242,18 +1259,20 @@ app.post("/api/followup/gerar-semana", async (req, res) => {
         criados.push(fu);
       } catch (_) {}
     }
-    res.json({ semana, total: criados.length });
+    res.json({ semana: getISOWeekString(), total: criados.length });
   } catch (e) {
     res.status(500).json({ error: "Erro ao gerar follow-ups", details: e.message });
   }
 });
 
-// Buscar follow-ups pendentes da semana atual
+// Buscar follow-ups pendentes do ciclo vigente de cada item
 app.get("/api/followup/pendentes", async (req, res) => {
   try {
-    const semana = getISOWeekString();
+    const itens = await prisma.estoque.findMany({ where: { contabiliza: false }, select: { id: true, followUpInicio: true, followUpIntervaloDias: true } });
+    const ciclos = itens.map((i) => ({ estoqueId: i.id, semana: cicloFollowUp(i) })).filter((c) => c.semana);
+    if (ciclos.length === 0) return res.json([]);
     const pendentes = await prisma.followUp.findMany({
-      where: { semana, temEstoque: null },
+      where: { temEstoque: null, OR: ciclos },
       include: { estoque: { select: { id: true, name: true, unit: true, quantity: true } } },
       orderBy: { createdAt: "asc" }
     });
@@ -1985,10 +2004,31 @@ app.post("/api/estoque_prod", async (req, res) => {
 
 app.put("/api/estoque_prod/:id", async (req, res) => {
   try {
-    const { name, quantity, unit, value, valuecusto, categoryId, contabiliza, mostrarPdv, isCombo, comboNome } = req.body;
+    const { name, quantity, unit, value, valuecusto, categoryId, contabiliza, mostrarPdv, isCombo, comboNome, followUpInicio, followUpFim } = req.body;
 
     if (!name || !quantity || !unit) {
       return res.status(400).json({ error: "Todos os campos são obrigatórios." });
+    }
+
+    // Descartável: período da 1ª solicitação de follow-up (só de hoje em diante); a duração vira a recorrência.
+    let followUpData = {};
+    if (contabiliza !== undefined && Boolean(contabiliza)) {
+      followUpData = { followUpInicio: null, followUpIntervaloDias: null };
+    } else if (contabiliza !== undefined && followUpInicio) {
+      const dataValida = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ""));
+      if (!dataValida(followUpInicio) || !dataValida(followUpFim)) {
+        return res.status(400).json({ error: "Informe as datas do follow-up no formato AAAA-MM-DD." });
+      }
+      if (diasEntre(followUpInicio, dataHoraLocal(new Date()).date) < 0) {
+        return res.status(400).json({ error: "A data inicial do follow-up não pode ser anterior a hoje." });
+      }
+      if (diasEntre(followUpFim, followUpInicio) < 0) {
+        return res.status(400).json({ error: "A data final do follow-up não pode ser anterior à inicial." });
+      }
+      followUpData = {
+        followUpInicio: new Date(`${followUpInicio}T00:00:00.000Z`),
+        followUpIntervaloDias: Math.max(1, diasEntre(followUpFim, followUpInicio)),
+      };
     }
 
     const parsedQuantity = parseInt(quantity, 10);
@@ -2031,6 +2071,7 @@ app.put("/api/estoque_prod/:id", async (req, res) => {
         valuecusto: parsedValueCusto,
         categoria_Id: categoryId ? parseInt(categoryId) : null,
         ...(contabiliza !== undefined ? { contabiliza: Boolean(contabiliza) } : {}),
+        ...followUpData,
         ...(mostrarPdv !== undefined ? { mostrarPdv: Boolean(mostrarPdv) } : {}),
         ...(isCombo !== undefined ? { isCombo: Boolean(isCombo) } : {}),
         ...(comboNome !== undefined ? { comboNome: comboNome || null } : {})
@@ -3349,7 +3390,9 @@ app.post('/api/sales', async (req, res) => {
     // Saque junto da venda (dinheiro entregue ao cliente + taxa sobre o saque)
     const saqueValorNum = saque && parseFloat(saque.valor) > 0 ? parseFloat(saque.valor) : 0;
     const saqueTaxaNum = saqueValorNum > 0 ? (parseFloat(saque.taxa) || 0) : 0;
-    const saqueFee = saqueValorNum > 0 ? saqueValorNum * (saqueTaxaNum / 100) : 0;
+    // Desconto negociado sobre a taxa do saque (nunca maior que a própria taxa)
+    const saqueDescontoNum = saqueValorNum > 0 ? Math.max(0, parseFloat(saque.desconto) || 0) : 0;
+    const saqueFee = saqueValorNum > 0 ? Math.max(0, saqueValorNum * (saqueTaxaNum / 100) - saqueDescontoNum) : 0;
 
     // Se há saque, exige caixa aberto para registrar a saída do dinheiro
     if (saqueValorNum > 0) {
@@ -3362,13 +3405,17 @@ app.post('/api/sales', async (req, res) => {
 
     // Identificar operador pelo token JWT
     let operatorName = null;
+    let operatorIsAdmin = false;
     try {
       const authHeader = req.headers.authorization;
       if (authHeader && authHeader.startsWith("Bearer ")) {
         const token = authHeader.split(" ")[1];
         const decoded = jwt.verify(token, SECRET_KEY);
-        const user = await prisma.user.findUnique({ where: { id: decoded.userId }, select: { name: true, username: true } });
-        if (user) operatorName = user.name || user.username;
+        const user = await prisma.user.findUnique({ where: { id: decoded.userId }, select: { name: true, username: true, acessos: true } });
+        if (user) {
+          operatorName = user.name || user.username;
+          operatorIsAdmin = user.acessos === true;
+        }
       }
     } catch {}
 
@@ -3440,6 +3487,21 @@ app.post('/api/sales', async (req, res) => {
 
     const saleTotal = parseFloat(finalTotal || total) + saqueFee;
 
+    // Taxa da maquininha/Pix por forma de pagamento: descontada do valor que entra no caixa
+    const formasTaxa = await prisma.pdvFormaPagamento.findMany({ select: { nome: true, valor: true, taxaPercentual: true } });
+    const chaveForma = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
+    const percTaxaForma = (ref) => {
+      const k = chaveForma(ref);
+      const f = formasTaxa.find((x) => chaveForma(x.nome) === k || chaveForma(x.valor) === k);
+      if (!f || ["vale", "pendente", "fiado"].includes(chaveForma(f.valor))) return 0;
+      return f.taxaPercentual || 0;
+    };
+    const taxaPagamento = Number(
+      (splitPay
+        ? splitPay.reduce((acc, s) => acc + ((parseFloat(s.valor) || 0) * percTaxaForma(s.forma)) / 100, 0)
+        : ((saleTotal + saqueValorNum) * percTaxaForma(paymentMethod)) / 100
+      ).toFixed(2)
+    );
     // Usar transação para garantir consistência entre venda, estoque e movimentação
     const result = await prisma.$transaction(async (tx) => {
       // 1. Criar a venda
@@ -3459,6 +3521,7 @@ app.post('/api/sales', async (req, res) => {
           observacoes: observacoes || null,
           saqueValor: saqueValorNum,
           saqueTaxa: saqueTaxaNum,
+          taxaPagamentoValor: taxaPagamento,
           items: {
             create: items.map(item => ({
               estoqueId: item.id,
@@ -3698,16 +3761,18 @@ app.post('/api/sales', async (req, res) => {
         }
 
         if (valorEntrada > 0) {
+          const taxaEntrada = Math.min(taxaPagamento, valorEntrada);
           const descricaoEntrada = `Venda #${result.id} — ${customerName || "Cliente não identificado"}` +
             (splitPay ? ` (${splitPay.map(s => `${s.forma}: R$${parseFloat(s.valor).toFixed(2)}`).join(", ")})` : ` — ${paymentMethod}`) +
-            (saqueValorNum > 0 ? ` (inclui saque R$${saqueValorNum.toFixed(2)})` : "");
+            (saqueValorNum > 0 ? ` (inclui saque R$${saqueValorNum.toFixed(2)})` : "") +
+            (taxaEntrada > 0 ? ` (bruto R$${valorEntrada.toFixed(2)} − taxa R$${taxaEntrada.toFixed(2)})` : "");
 
           await prisma.pdvCaixaTransacao.create({
             data: {
               caixaId: caixaAberto.id,
               tipo: "ENTRADA",
               categoria: "VENDA",
-              valor: valorEntrada,
+              valor: Number((valorEntrada - taxaEntrada).toFixed(2)),
               descricao: descricaoEntrada,
               userId: null,
               userName: operatorName || null,
@@ -3786,8 +3851,36 @@ app.post('/api/sales', async (req, res) => {
       }
 
       if (gastoBarCreates.length > 0) await Promise.all(gastoBarCreates);
+
+      // Administrador: o consumo em Vale também vira gasto pessoal (mesmo fluxo do vale em dinheiro do caixa)
+      if (operatorIsAdmin && valorVale > 0) {
+        const nomesItens = (items || []).map(it => `${it.quantity}x ${it.name}`).join(", ");
+        const descPessoal = [`Venda #${result.id}`, nomesItens, `Realizado por: ${funcionarioGB}`].filter(Boolean).join(" | ");
+        await prisma.despPessoal.create({
+          data: {
+            nomeDespesa: "Vale / PDV",
+            valorDespesa: parseFloat(valorVale.toFixed(2)),
+            descDespesa: descPessoal,
+            date: new Date(),
+            DespesaFixa: false,
+            tipoMovimento: "GASTO",
+            isVale: true,
+          },
+        });
+        await prisma.despPessoal.create({
+          data: {
+            nomeDespesa: "VALE",
+            valorDespesa: parseFloat(valorVale.toFixed(2)),
+            descDespesa: `Vale referente a: Vale / PDV (Venda #${result.id})`,
+            date: new Date(),
+            DespesaFixa: false,
+            tipoMovimento: "GANHO",
+            isVale: true,
+          },
+        });
+      }
     } catch (gbErr) {
-      console.error("Erro ao registrar Gastos Bar (não crítico):", gbErr.message);
+      console.error("Erro ao registrar Gastos Bar/Pessoal (não crítico):", gbErr.message);
     }
 
     // 6. Verificar estoque mínimo e atualizar ListaCompras para itens que baixaram estoque
@@ -5398,14 +5491,14 @@ app.post("/api/pdv-caixa-vale", async (req, res) => {
     if (isAdmin) {
       const descParts = [];
       if (origensPreenchidas.length > 0) {
-        descParts.push("Destino: " + origensPreenchidas.map(o => `${o.nome} (R$ ${parseFloat(o.valor).toFixed(2)})`).join(", "));
+        descParts.push("Origem: " + origensPreenchidas.map(o => `${o.nome} (R$ ${parseFloat(o.valor).toFixed(2)})`).join(", "));
       }
       if (observacao) descParts.push(observacao);
       if (userName) descParts.push(`Realizado por: ${userName}`);
 
       despesaPessoal = await prisma.despPessoal.create({
         data: {
-          nomeDespesa: "Vale / Sangria (PDV)",
+          nomeDespesa: "Vale / PDV",
           valorDespesa: parseFloat(valor),
           descDespesa: descParts.join(" | ") || null,
           date: new Date(),
@@ -5420,7 +5513,7 @@ app.post("/api/pdv-caixa-vale", async (req, res) => {
         data: {
           nomeDespesa: "VALE",
           valorDespesa: parseFloat(valor),
-          descDespesa: `Vale referente a: Vale / Sangria (PDV)`,
+          descDespesa: `Vale referente a: Vale / PDV`,
           date: new Date(),
           DespesaFixa: false,
           tipoMovimento: "GANHO",
@@ -6171,11 +6264,16 @@ app.post("/api/pdv-formas-pagamento", async (req, res) => {
 
 app.put("/api/pdv-formas-pagamento/:id", async (req, res) => {
   try {
-    const { ativo, pointEnabled, pointType } = req.body;
+    const { ativo, pointEnabled, pointType, taxaPercentual } = req.body;
     const data = {};
     if (ativo !== undefined) data.ativo = ativo;
     if (pointEnabled !== undefined) data.pointEnabled = !!pointEnabled;
     if (pointType !== undefined) data.pointType = pointType || null; // "credit_card" | "debit_card" | "pix" | "voucher" | null
+    if (taxaPercentual !== undefined) {
+      const perc = parseFloat(String(taxaPercentual).replace(",", "."));
+      if (isNaN(perc) || perc < 0 || perc > 100) return res.status(400).json({ error: "Taxa inválida. Informe um percentual entre 0 e 100." });
+      data.taxaPercentual = perc;
+    }
     const forma = await prisma.pdvFormaPagamento.update({
       where: { id: parseInt(req.params.id) },
       data,
@@ -6516,7 +6614,7 @@ app.put("/api/pdv-saque/config", async (req, res) => {
 
 app.post("/api/pdv-saque", async (req, res) => {
   try {
-    const { valor, observacao, formaPagamento, formaPagamentoNome } = req.body;
+    const { valor, observacao, formaPagamento, formaPagamentoNome, desconto } = req.body;
     if (!valor || parseFloat(valor) <= 0) {
       return res.status(400).json({ error: "Valor inválido para saque." });
     }
@@ -6544,10 +6642,12 @@ app.post("/api/pdv-saque", async (req, res) => {
     // Buscar taxa configurada (default 30%)
     const taxaConfig = await prisma.pdvConfigVenda.findUnique({ where: { chave: "taxa_saque_percentual" } });
     const taxaPerc = taxaConfig ? parseFloat(taxaConfig.valor) : 30;
-    const multiplicador = 1 + taxaPerc / 100;
-    const maquinaValor = (valorNum * multiplicador).toFixed(2);
+    // Desconto negociado: abate a taxa do saque, nunca o valor entregue ao cliente
+    const taxaValor = valorNum * (taxaPerc / 100);
+    const descontoNum = Math.min(Math.max(0, parseFloat(desconto) || 0), taxaValor);
+    const maquinaValor = (valorNum + taxaValor - descontoNum).toFixed(2);
     const formaLabel = (formaPagamentoNome || formaPagamento || "").toString().trim();
-    const partes = [`Saque R$${valorNum.toFixed(2)} (máquina: R$${maquinaValor}, taxa ${taxaPerc}%)`];
+    const partes = [`Saque R$${valorNum.toFixed(2)} (máquina: R$${maquinaValor}, taxa ${taxaPerc}%${descontoNum > 0 ? `, desconto R$${descontoNum.toFixed(2)}` : ""})`];
     if (formaLabel) partes.push(`Pagamento: ${formaLabel}`);
     if (observacao) partes.push(observacao);
     const descricao = partes.join(" — ");
@@ -6564,7 +6664,22 @@ app.post("/api/pdv-saque", async (req, res) => {
       },
     });
 
-    res.status(201).json({ transacao, maquinaValor: parseFloat(maquinaValor), taxa: taxaPerc });
+    if (descontoNum > 0) {
+      try {
+        await prisma.pdvGastoBar.create({
+          data: {
+            tipo: "DESCONTO",
+            funcionario: userName || "Operador",
+            descricao: `Desconto no saque de R$${valorNum.toFixed(2)}`,
+            valorTotal: Number(descontoNum.toFixed(2)),
+          },
+        });
+      } catch (gbErr) {
+        console.error("Erro ao registrar desconto do saque no Gastos Bar (não crítico):", gbErr.message);
+      }
+    }
+
+    res.status(201).json({ transacao, maquinaValor: parseFloat(maquinaValor), taxa: taxaPerc, desconto: descontoNum });
   } catch (error) {
     res.status(500).json({ error: "Erro ao registrar saque", details: error.message });
   }

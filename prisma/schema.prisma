@@ -114,6 +114,8 @@ model Estoque {
   value            Float
   valuecusto       Float
   contabiliza      Boolean             @default(true) // false = descartável (não baixa estoque; usa FollowUp)
+  followUpInicio        DateTime? // data da primeira solicitação de follow-up (só para contabiliza=false)
+  followUpIntervaloDias Int? // recorrência do follow-up, em dias, a partir de followUpInicio
   mostrarPdv       Boolean             @default(true) // false = não aparece na tela de venda do PDV
   isCombo          Boolean             @default(false) // true = não é unidade de medida real, e sim uma variação de venda (conjunto de produtos)
   comboNome        String? // rótulo exibido no PDV para a variação (ex.: "Combo", "Kit")
@@ -261,6 +263,7 @@ model Sale {
   observacoes     String? // observações do cliente (pedido online)
   saqueValor      Float      @default(0) // valor sacado em dinheiro entregue ao cliente (saque junto da venda)
   saqueTaxa       Float      @default(0) // percentual de taxa aplicado sobre o saque
+  taxaPagamentoValor Float   @default(0) // taxa da maquininha/Pix descontada desta venda (R$)
   items           SaleItem[]
   createdAt       DateTime   @default(now())
   updatedAt       DateTime   @updatedAt
@@ -464,6 +467,7 @@ model PdvFormaPagamento {
   ativo        Boolean  @default(true)
   pointEnabled Boolean  @default(false) // se true, o pagamento é processado na maquininha Mercado Pago Point
   pointType    String? // tipo de meio enviado à Point: "credit_card" | "debit_card" | null (o comprador escolhe no terminal)
+  taxaPercentual Float  @default(0) // % descontada da venda nesta forma (taxa da maquininha/Pix)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 }
